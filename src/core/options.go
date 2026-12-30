@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"strconv"
+	"strings"
 )
 
 func (c *Core) _applyOption(opt SetupOption) (err error) {
@@ -35,6 +37,49 @@ func (c *Core) _applyOption(opt SetupOption) (err error) {
 		pk := [32]byte{}
 		copy(pk[:], v)
 		c.config._allowedPublicKeys[pk] = struct{}{}
+	case TLSBulkLanes:
+		if v < 0 || v > 8 {
+			return fmt.Errorf("invalid number of auxiliary TLS connections: %d", v)
+		}
+		c.config.tlsBulkLanes = int(v)
+	case TLSUplinkPacing:
+		c.config.tlsUplinkPacing = bool(v)
+	case QUICStreams:
+		if v != 1 && v != 2 && v != 4 && v != 8 {
+			return fmt.Errorf("invalid QUIC stream count %d (want 1, 2, 4 or 8)", v)
+		}
+		c.config.quicStreams = int(v)
+	case QUICAdaptiveBulk:
+		c.config.bulkScheduling = QUICBulkScheduling{AdaptiveQueue: bool(v), Pacing: bool(v)}
+	case QUICBulkScheduling:
+		c.config.bulkScheduling = v
+	case QUICRecheckStartup:
+		c.config.recheckStartup = bool(v)
+	case QUICStreamStats:
+		c.config.streamStats = bool(v)
+	case QUICReservation:
+		c.config.interactivePorts = nil
+		c.config.bulkBytes = 0
+		if v.Ports == "" {
+			break
+		}
+		limit := uint64(maxBulkQueue)
+		if c.config.tlsBulkLanes > 0 {
+			limit = 2 << 20
+		}
+		if v.BulkBytes < 2048 || v.BulkBytes > limit {
+			return fmt.Errorf("bulk queue must be between 2048 and %d bytes", limit)
+		}
+		ports := make(map[uint16]bool)
+		for _, word := range strings.Split(v.Ports, ",") {
+			n, err := strconv.ParseUint(strings.TrimSpace(word), 10, 16)
+			if err != nil || n == 0 {
+				return fmt.Errorf("invalid interactive port %q", word)
+			}
+			ports[uint16(n)] = true
+		}
+		c.config.interactivePorts = ports
+		c.config.bulkBytes = v.BulkBytes
 	case GroupPassword:
 		c.config.groupPassword = string(v)
 	}
@@ -63,3 +108,55 @@ func (a NodeInfoPrivacy) isSetupOption()  {}
 func (a AllowedPublicKey) isSetupOption() {}
 func (a PeerFilter) isSetupOption()       {}
 func (a GroupPassword) isSetupOption()    {}
+
+// TLSBulkLanes requests a primary, this many data sockets and one ACK socket over TLS.
+type TLSBulkLanes int
+
+func (TLSBulkLanes) isSetupOption() {}
+
+// TLSUplinkPacing caps each outbound Linux TLS bulk socket at 10 Mbit/s.
+type TLSUplinkPacing bool
+
+func (TLSUplinkPacing) isSetupOption() {}
+
+// QUICStreams selects stock single-stream or experimental multistream QUIC.
+type QUICStreams int
+
+func (QUICStreams) isSetupOption() {}
+
+// QUICReservation assigns traffic by inner TCP/UDP service port in either
+// direction. An empty Ports string keeps the original round-robin policy.
+type QUICReservation struct {
+	Ports     string
+	BulkBytes uint64
+}
+
+func (QUICReservation) isSetupOption() {}
+
+// QUICAdaptiveBulk enables bounded queue growth and connection-wide pacing
+// on the reserved policy's bulk streams only.
+type QUICAdaptiveBulk bool
+
+func (QUICAdaptiveBulk) isSetupOption() {}
+
+// QUICBulkScheduling replaces the previous bulk policy. Both switches
+// are local to the outbound auxiliary streams of reserved links.
+type QUICBulkScheduling struct {
+	AdaptiveQueue bool `json:"adaptive_queue"`
+	Pacing        bool `json:"pacing"`
+	PacePercent   uint `json:"pace_percent,omitempty"` // zero selects the original 125%
+}
+
+func (QUICBulkScheduling) isSetupOption()  {}
+func (s QUICBulkScheduling) enabled() bool { return s.AdaptiveQueue || s.Pacing }
+
+// QUICRecheckStartup enables conservative delayed validation of the first
+// underfilled slow-start signal on this peer's outbound data.
+type QUICRecheckStartup bool
+
+func (QUICRecheckStartup) isSetupOption() {}
+
+// QUICStreamStats counts repeated STREAM byte offsets on outbound multistream links.
+type QUICStreamStats bool
+
+func (QUICStreamStats) isSetupOption() {}

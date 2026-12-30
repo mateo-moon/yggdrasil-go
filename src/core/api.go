@@ -20,6 +20,8 @@ type SelfInfo struct {
 }
 
 type PeerInfo struct {
+	TLSLanes      []QUICStreamInfo
+	QUICStreams   []QUICStreamInfo
 	URI           string
 	Up            bool
 	Inbound       bool
@@ -93,8 +95,12 @@ func (c *Core) GetPeers() []PeerInfo {
 			if c := state._conn; c != nil {
 				conn = c
 				peerinfo.Inbound = info.linkType == linkTypeIncoming
-				peerinfo.RXBytes = atomic.LoadUint64(&c.rx)
-				peerinfo.TXBytes = atomic.LoadUint64(&c.tx)
+				peerinfo.RXBytes, peerinfo.TXBytes = c.totals()
+				if _, tls := c.Conn.(*tlsLaneGroup); tls {
+					peerinfo.TLSLanes = c.streamInfo()
+				} else {
+					peerinfo.QUICStreams = c.streamInfo()
+				}
 				peerinfo.RXRate = atomic.LoadUint64(&c.rxrate)
 				peerinfo.TXRate = atomic.LoadUint64(&c.txrate)
 				peerinfo.Uptime = time.Since(c.up)

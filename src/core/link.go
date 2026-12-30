@@ -127,8 +127,7 @@ func (l *links) _updateAverages() {
 		if l._conn == nil {
 			continue
 		}
-		rx := atomic.LoadUint64(&l._conn.rx)
-		tx := atomic.LoadUint64(&l._conn.tx)
+		rx, tx := l._conn.totals()
 		lastrx := atomic.LoadUint64(&l._conn.lastrx)
 		lasttx := atomic.LoadUint64(&l._conn.lasttx)
 		atomic.StoreUint64(&l._conn.rxrate, rx-lastrx)
@@ -636,42 +635,42 @@ func (l *links) dialerFor(u *url.URL) (linkProtocol, error) {
 	return dialer, nil
 }
 
-func (l *links) handler(linkType linkType, options linkOptions, conn net.Conn, success func(), local bool) error {
+func (l *links) authenticate(linkType linkType, options linkOptions, conn net.Conn, local bool) (version_metadata, error) {
 	meta := version_getBaseMetadata()
 	meta.publicKey = l.core.public
 	meta.priority = options.priority
 	metaBytes, err := meta.encode(l.core.secret, options.password)
 	if err != nil {
-		return fmt.Errorf("failed to generate handshake: %w", err)
+		return meta, fmt.Errorf("failed to generate handshake: %w", err)
 	}
 	if err := conn.SetDeadline(time.Now().Add(time.Second * 6)); err != nil {
-		return fmt.Errorf("failed to set handshake deadline: %w", err)
+		return meta, fmt.Errorf("failed to set handshake deadline: %w", err)
 	}
 	n, err := conn.Write(metaBytes)
 	switch {
 	case err != nil:
-		return fmt.Errorf("write handshake: %w", err)
+		return meta, fmt.Errorf("write handshake: %w", err)
 	case n != len(metaBytes):
-		return fmt.Errorf("incomplete handshake send")
+		return meta, fmt.Errorf("incomplete handshake send")
 	}
 	meta = version_metadata{}
 	base := version_getBaseMetadata()
 	if err := meta.decode(conn, options.password); err != nil {
 		_ = conn.Close()
-		return err
+		return meta, err
 	}
 	if !meta.check() {
-		return fmt.Errorf("remote node incompatible version (local %s, remote %s)",
+		return meta, fmt.Errorf("remote node incompatible version (local %s, remote %s)",
 			fmt.Sprintf("%d.%d", base.majorVer, base.minorVer),
 			fmt.Sprintf("%d.%d", meta.majorVer, meta.minorVer),
 		)
 	}
 	if err = conn.SetDeadline(time.Time{}); err != nil {
-		return fmt.Errorf("failed to clear handshake deadline: %w", err)
+		return meta, fmt.Errorf("failed to clear handshake deadline: %w", err)
 	}
 	// Check that the node isn't trying to connect to itself.
 	if meta.publicKey.Equal(l.core.public) {
-		return ErrLinkToSelf
+		return meta, ErrLinkToSelf
 	}
 	// Check if the remote side matches the keys we expected. This is a bit of a weak
 	// check - in future versions we really should check a signature or something like that.
@@ -679,7 +678,7 @@ func (l *links) handler(linkType linkType, options linkOptions, conn net.Conn, s
 		var key keyArray
 		copy(key[:], meta.publicKey)
 		if _, allowed := pinned[key]; !allowed {
-			return fmt.Errorf("node public key that does not match pinned keys")
+			return meta, fmt.Errorf("node public key that does not match pinned keys")
 		}
 	}
 	// Check if we're authorized to connect to this key / IP
@@ -696,7 +695,34 @@ func (l *links) handler(linkType linkType, options linkOptions, conn net.Conn, s
 			}
 		}
 		if linkType == linkTypeIncoming && !isallowed {
-			return fmt.Errorf("node public key %q is not in AllowedPublicKeys", hex.EncodeToString(meta.publicKey))
+			return meta, fmt.Errorf("node public key %q is not in AllowedPublicKeys", hex.EncodeToString(meta.publicKey))
+		}
+	}
+
+	return meta, nil
+}
+
+func (l *links) handler(linkType linkType, options linkOptions, conn net.Conn, success func(), local bool) error {
+	meta, err := l.authenticate(linkType, options, conn, local)
+	if err != nil {
+		return err
+	}
+	if lc, ok := conn.(*linkConn); ok && l.core.multi != nil {
+		if group, ok := lc.Conn.(*tlsLaneGroup); ok {
+			if keyArray(meta.publicKey) != group.peer {
+				return fmt.Errorf("TLS identity mismatch")
+			}
+			stop, err := l.startMulti(lc, nil, meta, linkType, options, local)
+			if err != nil {
+				return err
+			}
+			defer stop()
+		} else if q, ok := lc.Conn.(*linkQUICStream); ok && l.core.config.quicStreams > 1 {
+			stop, err := l.startMulti(lc, q, meta, linkType, options, local)
+			if err != nil {
+				return err
+			}
+			defer stop()
 		}
 	}
 
@@ -789,13 +815,15 @@ func urlForLinkInfo(u url.URL) url.URL {
 type linkConn struct {
 	// tx and rx are at the beginning of the struct to ensure 64-bit alignment
 	// on 32-bit platforms, see https://pkg.go.dev/sync/atomic#pkg-note-BUG
-	rx     uint64
-	tx     uint64
-	rxrate uint64
-	txrate uint64
-	lastrx uint64
-	lasttx uint64
-	up     time.Time
+	rx        uint64
+	tx        uint64
+	rxrate    uint64
+	txrate    uint64
+	lastrx    uint64
+	lasttx    uint64
+	aux       atomic.Pointer[streamPeer]
+	sendQueue queueObservation
+	up        time.Time
 	net.Conn
 }
 

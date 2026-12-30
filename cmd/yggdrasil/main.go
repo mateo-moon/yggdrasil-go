@@ -41,6 +41,17 @@ type node struct {
 
 // The main function is responsible for configuring and starting Yggdrasil.
 func main() {
+	tlsLanes := flag.Int("tlsbulklanes", 0, "Experimental TLS data connections plus one ACK socket per pinned peer (1–8, both peers must agree, 0 disables)")
+	tlsPacing := flag.Bool("tlsuplinkpacing", false, "Linux only, limit each dialed TLS bulk socket to 10 Mbps")
+	streams := flag.Int("quicstreams", 1, "QUIC streams per link (1 or experimental 2, 4, 8, both peers must agree)")
+	interactive := flag.String("quicinteractiveports", "", "Reserve stream 0 for these inner TCP/UDP ports, comma-separated (default round robin)")
+	bulkBytes := flag.Uint64("quicbulkqueue", 16384, "Waiting bytes per bulk stream, up to 2097152 for TLS lanes or 524288 fixed / 131072 adaptive for QUIC")
+	adaptive := flag.Bool("quicadaptive", false, "Enable both -quicadaptivequeue and -quicbulkpacing")
+	adaptiveQueue := flag.Bool("quicadaptivequeue", false, "Grow and shrink reserved bulk queues between the base and 4x base")
+	bulkPacing := flag.Bool("quicbulkpacing", false, "Pace large reserved bulk writes using QUIC congestion feedback")
+	pacePercent := flag.Uint("quicpacepercent", 0, "Bulk pacing rate as percent of QUIC window/RTT, 70-150 (0 keeps 125, requires pacing)")
+	recheck := flag.Bool("quicrecheckstartup", false, "Recheck an underfilled QUIC slow start delay signal with bounded growth")
+	streamStats := flag.Bool("quicstreamstats", false, "Report QUIC congestion and loss on both peers, plus repeated STREAM bytes on dialed links")
 	genconf := flag.Bool("genconf", false, "print a new config to stdout")
 	useconf := flag.Bool("useconf", false, "read HJSON/JSON config from stdin")
 	useconffile := flag.String("useconffile", "", "read HJSON/JSON config from specified file path")
@@ -84,6 +95,7 @@ func main() {
 		logger = log.New(os.Stdout, "", log.Flags())
 		logger.Warnln("Logging defaulting to stdout")
 	}
+	logger.SetCallDepth(2)
 	if *normaliseconf {
 		setLogLevel("error", logger)
 	} else {
@@ -199,6 +211,13 @@ func main() {
 			Mask: net.CIDRMask(7, 128),
 		}
 		options := []core.SetupOption{
+			core.TLSBulkLanes(*tlsLanes),
+			core.TLSUplinkPacing(*tlsPacing),
+			core.QUICStreams(*streams),
+			core.QUICReservation{Ports: *interactive, BulkBytes: *bulkBytes},
+			core.QUICBulkScheduling{AdaptiveQueue: *adaptive || *adaptiveQueue, Pacing: *adaptive || *bulkPacing, PacePercent: *pacePercent},
+			core.QUICStreamStats(*streamStats),
+			core.QUICRecheckStartup(*recheck),
 			core.NodeInfo(cfg.NodeInfo),
 			core.NodeInfoPrivacy(cfg.NodeInfoPrivacy),
 			core.PeerFilter(func(ip net.IP) bool {

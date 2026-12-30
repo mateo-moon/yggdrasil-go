@@ -32,6 +32,7 @@ type Core struct {
 	secret ed25519.PrivateKey
 	public ed25519.PublicKey
 	links  links
+	multi  *multiQUIC
 	proto  protoHandler
 	log    Logger
 	config struct {
@@ -42,7 +43,15 @@ type Core struct {
 		nodeinfo           NodeInfo                   // immutable after startup
 		nodeinfoPrivacy    NodeInfoPrivacy            // immutable after startup
 		_allowedPublicKeys map[[32]byte]struct{}      // configurable after startup
-		groupPassword      string                     // immutable after startup
+		tlsBulkLanes       int
+		tlsUplinkPacing    bool
+		quicStreams        int // immutable after startup
+		interactivePorts   map[uint16]bool
+		bulkBytes          uint64
+		bulkScheduling     QUICBulkScheduling
+		streamStats        bool
+		recheckStartup     bool
+		groupPassword      string // immutable after startup
 	}
 	pathNotify func(ed25519.PublicKey)
 }
@@ -53,7 +62,10 @@ func New(cert *tls.Certificate, logger Logger, opts ...SetupOption) (*Core, erro
 	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	if c.log == nil {
-		c.log = log.New(io.Discard, "", 0)
+		// Avoid racing the logger's lazy initialization on first use.
+		discard := log.New(io.Discard, "", 0)
+		discard.SetCallDepth(2)
+		c.log = discard
 	}
 
 	if name := version.BuildName(); name != "unknown" {
@@ -76,6 +88,27 @@ func New(cert *tls.Certificate, logger Logger, opts ...SetupOption) (*Core, erro
 				return nil, fmt.Errorf("failed to apply configuration option %T: %w", opt, err)
 			}
 		}
+	}
+	if c.config.tlsUplinkPacing && c.config.tlsBulkLanes == 0 {
+		return nil, fmt.Errorf("TLS pacing requires TLS bulk lanes")
+	}
+	if c.config.tlsBulkLanes > 0 && (c.config.quicStreams > 1 || c.config.bulkScheduling.enabled() || len(c.config.interactivePorts) == 0) {
+		return nil, fmt.Errorf("TLS lanes require an interactive port reservation and no QUIC multistream options")
+	}
+	if len(c.config.interactivePorts) > 0 && c.config.quicStreams < 2 && c.config.tlsBulkLanes == 0 {
+		return nil, fmt.Errorf("reserving QUIC traffic requires 2, 4 or 8 streams")
+	}
+	if c.config.bulkScheduling.enabled() && len(c.config.interactivePorts) == 0 {
+		return nil, fmt.Errorf("QUIC bulk queue sizing and pacing require reserved interactive ports")
+	}
+	if c.config.bulkScheduling.AdaptiveQueue && c.config.bulkBytes > maxBulkQueue/4 {
+		return nil, fmt.Errorf("adaptive QUIC bulk queue base must be at most %d bytes", maxBulkQueue/4)
+	}
+	if policy := c.config.bulkScheduling; policy.PacePercent != 0 && (!policy.Pacing || policy.PacePercent < 70 || policy.PacePercent > 150) {
+		return nil, fmt.Errorf("QUIC pacing percentage requires pacing and a value between 70 and 150")
+	}
+	if c.config.streamStats && c.config.quicStreams < 2 {
+		return nil, fmt.Errorf("QUIC stream statistics require multiple streams")
 	}
 	if cert == nil || cert.PrivateKey == nil {
 		return nil, fmt.Errorf("no private key supplied")
@@ -103,6 +136,9 @@ func New(cert *tls.Certificate, logger Logger, opts ...SetupOption) (*Core, erro
 		iwn.WithPathNotify(c.doPathNotify),
 	); err != nil {
 		return nil, fmt.Errorf("error creating encryption: %w", err)
+	}
+	if c.config.quicStreams > 1 || c.config.tlsBulkLanes > 0 {
+		c.multi = &multiQUIC{incoming: make(chan lanePacket)}
 	}
 	c.proto.init(c)
 	if err := c.links.init(c); err != nil {
@@ -163,6 +199,14 @@ func (c *Core) _close() error {
 	return err
 }
 
+// Close also unblocks readers waiting on the merged QUIC receive channel.
+func (c *Core) Close() error {
+	if c.multi != nil {
+		c.cancel()
+	}
+	return c.PacketConn.Close()
+}
+
 func (c *Core) MTU() uint64 {
 	const sessionTypeOverhead = 1
 	MTU := min(c.PacketConn.MTU()-sessionTypeOverhead, 65535)
@@ -174,7 +218,11 @@ func (c *Core) ReadFrom(p []byte) (n int, from net.Addr, err error) {
 	defer freeBytes(buf)
 	for {
 		bs := buf
-		n, from, err = c.PacketConn.ReadFrom(bs)
+		if c.multi != nil {
+			n, from, err = c.multi.read(c, bs)
+		} else {
+			n, from, err = c.PacketConn.ReadFrom(bs)
+		}
 		if err != nil {
 			return 0, from, err
 		}
@@ -205,7 +253,16 @@ func (c *Core) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	defer func() { freeBytes(buf) }()
 	buf = append(buf, typeSessionTraffic)
 	buf = append(buf, p...)
-	n, err = c.PacketConn.WriteTo(buf, addr)
+	pc := c.PacketConn
+	if c.multi != nil {
+		if lane := c.multi.choose(addr, p); lane != nil {
+			if !lane.ready.Load() && lane.hold(buf) {
+				return len(p), nil
+			}
+			pc = lane.pc
+		}
+	}
+	n, err = pc.WriteTo(buf, addr)
 	if n > 0 {
 		n -= 1
 	}

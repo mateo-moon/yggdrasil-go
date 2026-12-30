@@ -22,6 +22,7 @@ type linkQUIC struct {
 type linkQUICStream struct {
 	*quic.Conn
 	*quic.Stream
+	sends *streamSends
 }
 
 func (s *linkQUICStream) Close() error {
@@ -49,12 +50,17 @@ func (l *links) newLinkQUIC() *linkQUIC {
 		links:     l,
 		tlsconfig: l.core.config.tls.Clone(),
 		quicconfig: &quic.Config{
+			RecheckSlowStart:      l.core.config.recheckStartup,
 			MaxIdleTimeout:        time.Minute,
 			KeepAlivePeriod:       time.Second * 20,
 			TokenStore:            quic.NewLRUTokenStore(255, 255),
 			MaxIncomingStreams:    1,
 			MaxIncomingUniStreams: -1,
 		},
+	}
+	if l.core.config.quicStreams > 1 {
+		lt.tlsconfig.NextProtos = []string{streamALPN(l.core.config.quicStreams)}
+		lt.quicconfig.MaxIncomingStreams = int64(l.core.config.quicStreams)
 	}
 	return lt
 }
@@ -69,9 +75,20 @@ func (l *linkQUIC) dial(ctx context.Context, url *url.URL, info linkInfo, option
 			tlsconfig.ServerName = sni
 		}
 		hostport := net.JoinHostPort(ip.String(), fmt.Sprintf("%d", port))
-		qc, err := quic.DialAddr(ctx, hostport, tlsconfig, l.quicconfig)
+		cfg := l.quicconfig
+		var sends *streamSends
+		if l.core.config.streamStats {
+			cfg = cfg.Clone()
+			sends = new(streamSends)
+			cfg.Tracer = sends.trace
+		}
+		qc, err := quic.DialAddr(ctx, hostport, tlsconfig, cfg)
 		if err != nil {
 			return nil, err
+		}
+		if l.core.config.quicStreams > 1 && qc.ConnectionState().TLS.NegotiatedProtocol != streamALPN(l.core.config.quicStreams) {
+			_ = qc.CloseWithError(1, "matching stream count required")
+			return nil, fmt.Errorf("QUIC peer did not negotiate %s", streamALPN(l.core.config.quicStreams))
 		}
 		qs, err := qc.OpenStreamSync(ctx)
 		if err != nil {
@@ -81,6 +98,7 @@ func (l *linkQUIC) dial(ctx context.Context, url *url.URL, info linkInfo, option
 		return &linkQUICStream{
 			Conn:   qc,
 			Stream: qs,
+			sends:  sends,
 		}, nil
 	})
 }
@@ -111,6 +129,10 @@ func (l *linkQUIC) listen(ctx context.Context, url *url.URL, _ string) (net.List
 func (l *linkQUIC) waitForStream(ctx context.Context, qc *quic.Conn, ch chan *linkQUICStream) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	if l.core.config.quicStreams > 1 && qc.ConnectionState().TLS.NegotiatedProtocol != streamALPN(l.core.config.quicStreams) {
+		_ = qc.CloseWithError(1, "matching stream count required")
+		return
+	}
 	qs, err := qc.AcceptStream(ctx)
 	if err != nil {
 		_ = qc.CloseWithError(1, fmt.Sprintf("stream error: %s", err))

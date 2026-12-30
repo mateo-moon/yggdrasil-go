@@ -28,6 +28,11 @@ func (l *links) newLinkTLS(tcp *linkTCP) *linkTLS {
 		},
 		config: l.core.config.tls.Clone(),
 	}
+	if n := l.core.config.tlsBulkLanes; n > 0 {
+		lt.config.ClientAuth = tls.RequireAnyClientCert
+		lt.config.NextProtos = []string{tlsLaneProtocol(n + 2)}
+		lt.config.MinVersion = tls.VersionTLS13
+	}
 	return lt
 }
 
@@ -52,6 +57,10 @@ func (l *linkTLS) dial(ctx context.Context, url *url.URL, info linkInfo, options
 			NetDialer: dialer,
 			Config:    tlsconfig,
 		}
+		if n := l.core.config.tlsBulkLanes; n > 0 {
+			tlsconfig.MinVersion = tls.VersionTLS13
+			return dialTLSLanes(ctx, tlsdialer, addr.String(), n+2, options.pinnedEd25519Keys)
+		}
 		return tlsdialer.DialContext(ctx, "tcp", addr.String())
 	})
 }
@@ -68,5 +77,8 @@ func (l *linkTLS) listen(ctx context.Context, url *url.URL, sintf string) (net.L
 		return nil, err
 	}
 	tlslistener := tls.NewListener(listener, l.config)
+	if n := l.core.config.tlsBulkLanes; n > 0 {
+		return listenTLSLanes(ctx, tlslistener, n+2), nil
+	}
 	return tlslistener, nil
 }
