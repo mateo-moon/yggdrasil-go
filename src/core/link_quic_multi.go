@@ -480,7 +480,7 @@ func (l *links) startMulti(main *linkConn, q *linkQUICStream, remote version_met
 		lane.conn.sendQueue.limit.Store(limit)
 		options := []iwn.Option{iwn.WithPeerMaxMessageSize(65535 * 2), iwn.WithPeerSendQueueBytes(c.config.bulkBytes)}
 		if tlsOK {
-			options = lane.receiveOptions(options, i < d.flows.ack)
+			options = lane.receiveOptions(options, i < d.flows.ack, c.config.both2)
 		}
 		if pacer != nil {
 			lane.controller = newBulkLane(pacer, limit, c.config.bulkScheduling)
@@ -492,7 +492,10 @@ func (l *links) startMulti(main *linkConn, q *linkQUICStream, remote version_met
 		}
 	}
 	if tlsOK {
-		d.initRecovery(ctx, group, &workers)
+		d.initRecovery(ctx, group, &workers, c.config.both2)
+		if c.config.both2 && d.flows.recovery == nil {
+			return nil, fmt.Errorf("Both2 needs socket information on all data connections")
+		}
 	}
 	if _, loaded := c.multi.peers.LoadOrStore(key, d); loaded {
 		return nil, fmt.Errorf("duplicate multistream QUIC peer")

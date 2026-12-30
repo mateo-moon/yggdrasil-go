@@ -40,6 +40,10 @@ func (m *Yggdrasil) StartAutoconfigure() error {
 // StartJSON starts a node with the given JSON config. You can get JSON config
 // (rather than HJSON) by using the GenerateConfigJSON() function
 func (m *Yggdrasil) StartJSON(configjson []byte) error {
+	return m.start(configjson, false)
+}
+
+func (m *Yggdrasil) start(configjson []byte, both2 bool) error {
 	debug.SetMemoryLimit(1024 * 1024 * 40)
 
 	logger := log.New(m.log, "", 0)
@@ -63,6 +67,12 @@ func (m *Yggdrasil) StartJSON(configjson []byte) error {
 			core.PeerFilter(func(ip net.IP) bool {
 				return !iprange.Contains(ip)
 			}),
+		}
+		if both2 {
+			if err := validateBoth2(m.config); err != nil {
+				return err
+			}
+			options = append(options, core.Both2("8443"))
 		}
 		for _, peer := range m.config.Peers {
 			options = append(options, core.Peer{URI: peer})
@@ -154,6 +164,9 @@ func (m *Yggdrasil) SetPeersCallback(cb PeersCallback) {
 
 // Stop the mobile Yggdrasil instance
 func (m *Yggdrasil) Stop() error {
+	if m.core == nil {
+		return nil
+	}
 	m.SetPeersCallback(nil)
 	logger := log.New(m.log, "", 0)
 	logger.EnableLevel("info")
@@ -255,7 +268,7 @@ func (m *Yggdrasil) GetTreeJSON() (result string) {
 
 // GetMTU returns the configured node MTU. This must be called AFTER Start.
 func (m *Yggdrasil) GetMTU() int {
-	return int(m.core.MTU())
+	return int(m.iprwc.MTU())
 }
 
 func GetVersion() string {

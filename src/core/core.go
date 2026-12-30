@@ -44,6 +44,7 @@ type Core struct {
 		nodeinfoPrivacy    NodeInfoPrivacy            // immutable after startup
 		_allowedPublicKeys map[[32]byte]struct{}      // configurable after startup
 		tlsBulkLanes       int
+		both2              bool
 		tlsUplinkPacing    bool
 		quicStreams        int // immutable after startup
 		interactivePorts   map[uint16]bool

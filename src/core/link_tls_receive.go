@@ -12,11 +12,11 @@ import (
 // Neither the shared primary nor the pure ACK connection needs extra space.
 const bulkReceiveBytes = 2 << 20
 
-func (s *streamLane) receiveOptions(opts []iwn.Option, bulk bool) []iwn.Option {
-	if bulk && os.Getenv("YGG_BULK_RECEIVE") == "1" {
+func (s *streamLane) receiveOptions(opts []iwn.Option, bulk, both2 bool) []iwn.Option {
+	if bulk && (both2 || os.Getenv("YGG_BULK_RECEIVE") == "1") {
 		opts = append(opts, iwn.WithReceiveQueueBytes(bulkReceiveBytes))
 	}
-	if os.Getenv("YGG_LANE_TRACE") == "1" {
+	if both2 || os.Getenv("YGG_LANE_TRACE") == "1" {
 		s.received = new(laneDelivery)
 		opts = append(opts, iwn.WithReceiveQueueStats())
 	}

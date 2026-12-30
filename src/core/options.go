@@ -37,6 +37,10 @@ func (c *Core) _applyOption(opt SetupOption) (err error) {
 		pk := [32]byte{}
 		copy(pk[:], v)
 		c.config._allowedPublicKeys[pk] = struct{}{}
+	case Both2:
+		c.config.both2 = true
+		c.config.tlsBulkLanes = 8
+		return c._applyOption(QUICReservation{Ports: string(v), BulkBytes: 2 << 20})
 	case TLSBulkLanes:
 		if v < 0 || v > 8 {
 			return fmt.Errorf("invalid number of auxiliary TLS connections: %d", v)
@@ -85,6 +89,12 @@ func (c *Core) _applyOption(opt SetupOption) (err error) {
 	}
 	return
 }
+
+// Both2 enables the pinned eight-lane TLS profile on this core only.
+// The value lists the inner interactive ports on both peers.
+type Both2 string
+
+func (Both2) isSetupOption() {}
 
 type SetupOption interface {
 	isSetupOption()

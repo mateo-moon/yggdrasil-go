@@ -41,12 +41,15 @@ func recoveryOptions() recoveryInfo {
 	}
 }
 
-func (d *streamPeer) initRecovery(ctx context.Context, group *tlsLaneGroup, workers *sync.WaitGroup) {
+func (d *streamPeer) initRecovery(ctx context.Context, group *tlsLaneGroup, workers *sync.WaitGroup, both2 bool) {
 	if os.Getenv("YGG_LANE_TRACE") == "1" {
 		d.trace = startLaneTrace(ctx, group, workers)
 		d.flows.payloads = new(lanePayloads)
 	}
 	options := recoveryOptions()
+	if both2 {
+		options.BulkSelection, options.TailProbes = true, true
+	}
 	if !options.BulkSelection && !options.TailProbes {
 		return
 	}

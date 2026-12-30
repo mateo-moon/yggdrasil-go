@@ -1,6 +1,6 @@
 module github.com/yggdrasil-network/yggdrasil-go
 
-go 1.26.0
+go 1.26.3
 
 require (
 	github.com/Arceliar/ironwood v0.0.0-20261220114315-92de31e0fe09
@@ -31,10 +31,13 @@ require (
 	github.com/clipperhouse/displaywidth v0.11.0 // indirect
 	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect
 	github.com/goccy/go-json v0.12.0 // indirect
+	github.com/google/btree v1.1.2 // indirect
 	github.com/mattn/go-colorable v0.1.16 // indirect
 	github.com/olekukonko/cat v0.0.0-20250911104152-50322a0618f6 // indirect
 	github.com/olekukonko/errors v1.3.0 // indirect
 	github.com/olekukonko/ll v0.1.10 // indirect
+	golang.org/x/exp v0.0.0-20250711185948-6ae5c78190dc // indirect
+	golang.org/x/time v0.15.0 // indirect
 )
 
 require (
@@ -44,6 +47,8 @@ require (
 	github.com/mattn/go-runewidth v0.0.33 // indirect
 	github.com/olekukonko/tablewriter v1.1.5
 	github.com/vishvananda/netns v0.0.5 // indirect
+	golang.org/x/mobile v0.0.0-20261210021432-8278c22f72ca
+	gvisor.dev/gvisor v0.0.0-20261007013801-e9de1a2d49dd
 	suah.dev/protect v1.2.4
 )
 
