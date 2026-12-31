@@ -11,16 +11,19 @@ import (
 const recoveryIdle = time.Second
 
 type recoveryInfo struct {
-	BulkSelection bool                   `json:"bulk_selection"`
-	TailProbes    bool                   `json:"tail_probes"`
-	Checked       uint64                 `json:"checked"`
-	Impaired      uint64                 `json:"impaired"`
-	Busy          uint64                 `json:"busy"`
-	NoSpare       uint64                 `json:"no_spare"`
-	Moved         uint64                 `json:"moved"`
-	Probes        uint64                 `json:"probes"`
-	Diverted      [maxQUICStreams]uint64 `json:"diverted"`
-	Carrier       [maxQUICStreams]int    `json:"carrier"`
+	ReceiptPriority bool                   `json:"receipt_priority,omitempty"`
+	Receipts        uint64                 `json:"receipts,omitempty"`
+	ReceiptBytes    uint64                 `json:"receipt_bytes,omitempty"`
+	BulkSelection   bool                   `json:"bulk_selection"`
+	TailProbes      bool                   `json:"tail_probes"`
+	Checked         uint64                 `json:"checked"`
+	Impaired        uint64                 `json:"impaired"`
+	Busy            uint64                 `json:"busy"`
+	NoSpare         uint64                 `json:"no_spare"`
+	Moved           uint64                 `json:"moved"`
+	Probes          uint64                 `json:"probes"`
+	Diverted        [maxQUICStreams]uint64 `json:"diverted"`
+	Carrier         [maxQUICStreams]int    `json:"carrier"`
 }
 type laneRecovery struct {
 	read       []func() (lanePoint, bool)
@@ -60,6 +63,11 @@ func (d *streamPeer) initRecovery(ctx context.Context, group *tlsLaneGroup, work
 		if i > 0 {
 			r.info.Carrier[i-1] = i
 		}
+	}
+	// Enable only on opted-in, paced TLS listeners with a dedicated ACK lane.
+	if d.download != nil && os.Getenv("YGG_TLS_RECEIPTS") == "1" && d.flows.ack != 0 {
+		r.info.ReceiptPriority = true
+		d.flows.replies = new(receiptLimiter)
 	}
 	d.flows.recovery = r
 }

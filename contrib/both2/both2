@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""Start a private Linux Both2 endpoint for a paired Both2 iOS device."""
+import argparse, contextlib, fcntl, getpass, hashlib, ipaddress, json, os, re
+import secrets, signal, socket, stat, subprocess as sp, sys, tempfile, time
+from pathlib import Path
+
+BIN = Path(__file__).resolve().parent / "bin"
+KEYDIR = Path("/var/lib/ygg-both2")
+RUNDIR = Path("/run/ygg-both2")
+IFACE = "yggboth2"
+MIB2 = 2097152
+ACK_LIMIT = 524288
+MODES = {
+    # Download control, upload reply priority. Both are listener-only.
+    "combined": (True, True),
+    "paced": (True, False),
+    "reference": (False, False),
+}
+ROUTE = ("advmss", "8132", "initrwnd", "32", "window", "524280", "congctl", "reno")
+HASHES = {
+    "yggdrasil": "5e690c3e91352c235a58a1f18a3a63baa5390415cbb554c860a467c72381ebee",
+    "yggdrasilctl": "54f3f8edc33df353fcafdefa9e27491bd06e6980f4c8f71c12d46999dca0d0e2",
+}
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C",
+       "YGG_BULK_SELECTION":"1", "YGG_TAIL_PROBES":"1",
+       "YGG_BULK_RECEIVE":"1", "YGG_LANE_TRACE":"1"}
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+def directory(path):
+    path.mkdir(mode=0o700, exist_ok=True)
+    st = path.lstat()
+    require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid() and not st.st_mode & 0o077,
+            f"Check ownership and 0700 mode of {path}")
+
+def run(*cmd, data=None):
+    return sp.check_output(cmd, input=data, timeout=10, env=ENV)
+
+def identity(folder, create=False):
+    key = folder / "key.pem"
+    if create and not key.exists():
+        cfg = run(BIN/"yggdrasil", "-genconf", "-json")
+        pem = run(BIN/"yggdrasil", "-useconf", "-exportkey", data=cfg)
+        require(b"PRIVATE KEY" in pem, "Key export failed")
+        with key.open("xb") as f:
+            f.write(pem)
+    require(key.exists(), "Run init on this host first")
+    st = key.lstat()
+    require(stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and not st.st_mode & 0o077,
+            f"Check ownership and 0600 mode of {key}")
+    cfg = json.dumps({"PrivateKeyPath":str(key)}).encode()
+    pub, addr = [run(BIN/"yggdrasil", "-useconf", flag, data=cfg).decode().strip()
+                 for flag in ("-publickey", "-address")]
+    require(re.fullmatch("[0-9a-f]{64}", pub), "Unexpected public key")
+    return key, pub, str(ipaddress.IPv6Address(addr))
+
+def endpoint(folder):
+    return "unix://" + str(folder/"admin.sock")
+
+def ctl(folder, action):
+    return json.loads(run(BIN/"yggdrasilctl", "-endpoint="+endpoint(folder), "-json", action))
+
+def child_env(mode):
+    download, receipts = MODES[mode]
+    return dict(ENV, YGG_TLS_DOWNLOAD=str(int(download)), YGG_TLS_RECEIPTS=str(int(receipts)))
+
+@contextlib.contextmanager
+def daemon(folder, key, peer, secret, server, addr, ports, interface, mode):
+    config = dict(PrivateKeyPath=str(key), AdminListen=endpoint(folder),
+                  Listen=[addr] if server else [], Peers=[] if server else [addr+"?key="+peer],
+                  AllowedPublicKeys=[peer], GroupPassword=secret, NodeInfoPrivacy=True,
+                  MulticastInterfaces=[], InterfacePeers={}, IfName=interface, IfMTU=32768)
+    cmd = [BIN/"yggdrasil", "-tlsroutequeue", "-tlsackqueue",
+           "-tlsbulklanes", "8", "-quicinteractiveports", ports,
+           "-quicbulkqueue", str(MIB2), "-loglevel", "error", "-useconf"]
+    proc = sp.Popen(cmd, stdin=sp.PIPE, env=child_env(mode))
+    try:
+        with proc.stdin:
+            proc.stdin.write(json.dumps(config).encode())
+        for _ in range(100):
+            require(proc.poll() is None, "Yggdrasil exited at startup")
+            if (folder/"admin.sock").is_socket():
+                break
+            time.sleep(.1)
+        else:
+            raise RuntimeError("No admin socket")
+        me = ctl(folder, "getSelf")
+        require(me["build_version"] == "0.5.16", "Wrong daemon version")
+        if interface != "none":
+            tun = ctl(folder, "getTun")
+            require(tun["enabled"] and tun["name"]==interface and tun["mtu"]==32768,
+                    "Unexpected TUN settings")
+        yield proc
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=8)
+            except sp.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+def ready(folder, key=None, server=None, mode=None):
+    up = [p for p in ctl(folder, "getPeers")["peers"] if p["up"]]
+    if not up:
+        return None
+    require(len(up)==1, "Unexpected number of peers")
+    p = up[0]
+    require((key is None or p["key"]==key) and (server is None or p["inbound"]==server),
+            "Check remote key and role")
+    lanes = p.get("tls_lanes", [])
+    require([x["role"] for x in lanes]==["interactive"]+["bulk"]*8+["ack"], "Wrong lane configuration")
+    if not all(x.get("ready") for x in lanes[1:]):
+        return None
+    r = lanes[0].get("recovery", {})
+    require(r.get("bulk_selection") and r.get("tail_probes") and not r.get("renew"),
+            "Linux TCP information or recovery flags unavailable")
+    require([x["receive"]["limit"] for x in lanes[1:]]==[MIB2]*8+[ACK_LIMIT]
+            and all(x["queue_limit"]==MIB2 for x in lanes[1:]), "Unexpected queue settings")
+    window = lanes[0].get("download_window") is not None
+    pacer = lanes[0].get("download_pacer") is not None
+    receipts = r.get("receipt_priority", False)
+    require(window == pacer and type(receipts) is bool, "Inconsistent download or reply controls")
+    active = next((name for name, flags in MODES.items() if flags == (window, receipts)), None)
+    require(active is not None, "Unrecognized transport settings")
+    if p["inbound"]:
+        require(mode is None or active == mode, "Server transport settings do not match requested mode")
+    else:
+        require(active == "reference", "Listener-only controls active on client")
+        active = "client"
+    addr = ipaddress.IPv6Address(p["address"])
+    require(addr in ipaddress.IPv6Network("200::/8"), "Unexpected peer address")
+    return str(addr), active
+
+def selftest(mode):
+    with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
+        folders = [Path(td)/x for x in ("server","client")]
+        for d in folders:
+            directory(d)
+        nodes = [identity(d, True) for d in folders]
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1",0))
+            addr = "tls://127.0.0.1:"+str(sock.getsockname()[1])
+        secret = secrets.token_hex(32)
+        for i,d in enumerate(folders):
+            stack.enter_context(daemon(d, nodes[i][0], nodes[1-i][1], secret, i==0, addr, "8443", "none", mode))
+        for _ in range(80):
+            if all(ready(d,nodes[1-i][1],i==0,mode)==(nodes[1-i][2], mode if i==0 else "client")
+                   for i,d in enumerate(folders)):
+                print("Verified", mode, "mode, both identities, ten TLS connections, queue budgets and recovery flags.")
+                return
+            time.sleep(.5)
+        raise RuntimeError("Timed out waiting for the local pair")
+
+def ip(*args):
+    return run("ip","-6","route",*args).decode()
+
+def check_route(remote):
+    route = ip("show","exact",remote+"/128").split()
+    for metric,value in zip(ROUTE[::2],ROUTE[1::2]):
+        require((metric,value) in zip(route,route[1:]), "Unable to verify peer route metric "+metric)
+    require("dev "+IFACE in ip("get",remote), "Wrong peer route")
+
+def start(args, own):
+    server = args.action=="server"
+    addr = ipaddress.IPv4Address(args.vps)
+    require(not (addr.is_unspecified or addr.is_multicast), "Supply a specific VPS address")
+    peer = args.peer.lower()
+    require(re.fullmatch("[a-f0-9]{64}", peer) and peer!=own[1], "Supply the other node's public key")
+    ports = args.interactive.split(",")
+    require(all(re.fullmatch("[0-9]{1,5}",p) and 1<=int(p)<=65535 for p in ports), "Invalid ports")
+    require(1<=args.port<=65535, "Invalid TCP port")
+    directory(RUNDIR)
+    with (RUNDIR/"lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require(Path("/dev/net/tun").is_char_device(), "Linux TUN is required")
+        require(not Path("/sys/class/net",IFACE).exists(), "Interface already in use")
+        require(not ip("show","root","200::/7").strip(), "Existing Yggdrasil routes. Use a separate machine or network namespace.")
+        require(sys.stdin.isatty(), "Start from a terminal to enter the shared password")
+        secret = getpass.getpass("Shared group password for this pair: ")
+        require(secret, "A shared group password is required")
+        url = f"tls://{addr}:{args.port}"
+        with daemon(RUNDIR,own[0],peer,secret,server,url,args.interactive,IFACE,args.mode) as proc:
+            print("Local IPv6",own[2],flush=True)
+            if server:
+                print("Server mode",args.mode,flush=True)
+            print("Waiting for the other peer. Ctrl-C stops this node.",flush=True)
+            for _ in range(300):
+                require(proc.poll() is None, "Yggdrasil stopped")
+                status = ready(RUNDIR,peer,server,args.mode)
+                if status:
+                    remote,active = status
+                    break
+                time.sleep(1)
+            else:
+                raise RuntimeError("No matching peer after 5 minutes. Check keys, password, IP and TCP port.")
+            if server:
+                ip("add",remote+"/128","dev",IFACE,*ROUTE)
+                check_route(remote)
+            else:
+                require("dev "+IFACE in ip("get",remote), "Wrong peer route")
+            print("Both2 ready.",active,"peer IPv6",remote,flush=True)
+            print("Try  ping -6 -c 3",remote,flush=True)
+            require(proc.wait()==0, "Yggdrasil stopped with an error")
+
+def main():
+    os.umask(0o077)
+    cli=argparse.ArgumentParser(description=__doc__)
+    sub=cli.add_subparsers(dest="action",required=True)
+    for name in ("init","status"):
+        sub.add_parser(name)
+    def mode_option(command):
+        command.add_argument("--mode",choices=tuple(MODES),default="combined",
+                             help="server download and reply controls (default combined)")
+    mode_option(sub.add_parser("selftest"))
+    for name in ("server","client"):
+        command=sub.add_parser(name)
+        command.add_argument("vps",metavar="VPS_IPV4")
+        command.add_argument("peer",metavar="OTHER_PUBLIC_KEY")
+        command.add_argument("--port",type=int,default=39761)
+        command.add_argument("--interactive",default="8443",metavar="PORTS")
+        if name=="server":
+            mode_option(command)
+        else:
+            command.set_defaults(mode="reference")
+    args=cli.parse_args()
+    require(sys.platform.startswith("linux"), "This binary package targets Linux amd64")
+    for f,expected in HASHES.items():
+        require(hashlib.sha256((BIN/f).read_bytes()).hexdigest()==expected, "Wrong binary "+f)
+    if args.action=="selftest":
+        return selftest(args.mode)
+    require(os.geteuid()==0, "Run this command as root on the intended Linux node")
+    if args.action=="status":
+        print("Local IPv6",ctl(RUNDIR,"getSelf")["address"])
+        status=ready(RUNDIR)
+        if status:
+            remote,active=status
+            if active != "client":
+                check_route(remote)
+            print("Both2 ready.",active,"peer IPv6",remote)
+        else:
+            print("Waiting for a peer")
+        return
+    directory(KEYDIR)
+    own=identity(KEYDIR, args.action=="init")
+    if args.action=="init":
+        print("Public key",own[1])
+        print("Local IPv6",own[2])
+    else:
+        start(args,own)
+
+if __name__=="__main__":
+    def stop(signum,frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM,stop)
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("Stopped.")
+    except (OSError,ValueError,RuntimeError,sp.SubprocessError,KeyError,EOFError) as error:
+        sys.exit(f"Both2 error: {error}")

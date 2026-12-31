@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -40,11 +41,14 @@ type lanePacket struct {
 }
 
 type streamPeer struct {
-	trace   *laneTrace
-	lanes   []streamLane
-	flows   flowTable
-	stats   bool
-	recheck bool
+	download      *downloadWindow
+	downloadPacer *tlsDownloadPacer
+	routeQueue    bool
+	trace         *laneTrace
+	lanes         []streamLane
+	flows         flowTable
+	stats         bool
+	recheck       bool
 }
 
 func (d *streamPeer) ready() bool {
@@ -153,6 +157,7 @@ func (s *streamLane) warm(kind linkType) {
 
 type flowKey [37]byte // next header, IPv6 source and destination, both ports
 type flowEntry struct {
+	receipt  receiptCredit
 	last     time.Time
 	lane     int
 	dataAt   time.Time
@@ -164,6 +169,7 @@ type flowEntry struct {
 type lanePayloads [maxQUICStreams][maxQUICStreams]uint64
 
 type flowTable struct {
+	replies *receiptLimiter
 	sync.Mutex
 	payloads *lanePayloads
 	recovery *laneRecovery
@@ -193,9 +199,9 @@ func identifyFlow(p []byte) (flowKey, bool) {
 	return k, true
 }
 
-// Only bare IPv6 TCP with a header-only ACK may use the separate TLS
+// Identify bare IPv6 TCP with a header-only ACK for the separate TLS
 // connection. TCP options (timestamps and SACK) and ECN feedback are OK.
-// Leave connection setup, termination, payload and ambiguous forms in order
+// Leave connection setup, termination, and ambiguous forms in order
 // on the data lane. This is classification, not TCP header validation.
 func pureTCPAck(p []byte) bool {
 	if len(p) < 60 || p[0]>>4 != 6 || p[6] != 6 || int(binary.BigEndian.Uint16(p[4:])) != len(p)-40 {
@@ -217,6 +223,9 @@ func (f *flowTable) carrier(k flowKey, size int, ready bool, now time.Time, ack 
 }
 
 func (f *flowTable) route(k flowKey, size int, ready bool, now time.Time, ack bool, payload int) int {
+	return f.routePacket(k, size, ready, now, ack, payload, nil)
+}
+func (f *flowTable) routePacket(k flowKey, size int, ready bool, now time.Time, ack bool, payload int, packet []byte) int {
 	f.Lock()
 	defer f.Unlock()
 	if f.entries == nil {
@@ -259,6 +268,13 @@ func (f *flowTable) route(k flowKey, size int, ready bool, now time.Time, ack bo
 			f.next = (e.lane + 1) % f.count
 		}
 		f.assigned[e.lane]++
+	}
+	if f.replies != nil && ready && f.ack != 0 && e.lane != 0 && k[0] == 6 && f.recovery != nil {
+		if e.receipt.use(packet, now, f.replies) {
+			ack = true
+			f.recovery.info.Receipts++
+			f.recovery.info.ReceiptBytes += uint64(size)
+		}
 	}
 	index := e.lane
 	if f.recovery != nil && f.recovery.info.BulkSelection && e.lane != 0 && k[0] == 6 && !ack {
@@ -317,7 +333,11 @@ func (m *multiQUIC) choose(dest net.Addr, data []byte) *streamLane {
 	if peer.flows.payloads != nil {
 		payload = tcpPayloadSize(data)
 	}
-	lane := peer.flows.route(key, len(data), peer.ready(), time.Now(), ack, payload)
+	now := time.Now()
+	if peer.download != nil {
+		peer.download.outgoing(data, now)
+	}
+	lane := peer.flows.routePacket(key, len(data), peer.ready(), now, ack, payload, data)
 	return &peer.lanes[lane]
 }
 
@@ -328,6 +348,15 @@ func (m *multiQUIC) read(c *Core, dst []byte) (int, net.Addr, error) {
 	select {
 	case packet := <-m.incoming:
 		n := copy(dst, packet.data)
+		if n > 1 && dst[0] == typeSessionTraffic && n == len(packet.data) {
+			if addr, ok := packet.from.(iwt.Addr); ok && len(addr) == len(keyArray{}) {
+				if p, ok := m.peers.Load(keyArray(addr)); ok {
+					if w := p.(*streamPeer).download; w != nil {
+						w.incoming(dst[1:n], time.Now())
+					}
+				}
+			}
+		}
 		freeBytes(packet.data)
 		return n, packet.from, packet.err
 	case <-c.ctx.Done():
@@ -399,6 +428,7 @@ func (l *links) startMulti(main *linkConn, q *linkQUICStream, remote version_met
 		d.flows.count--
 		d.flows.ack = count - 1
 	}
+	d.routeQueue = tlsOK && c.config.tlsRouteQueue
 	d.stats = c.config.streamStats
 	d.recheck = c.config.recheckStartup
 	main.sendQueue.limit.Store(65535 * 2)
@@ -436,6 +466,10 @@ func (l *links) startMulti(main *linkConn, q *linkQUICStream, remote version_met
 	}
 	timeout, end := context.WithTimeout(ctx, 10*time.Second)
 	defer end()
+	if tlsOK && kind == linkTypeIncoming && c.config.bulkBytes == 2<<20 && os.Getenv("YGG_TLS_DOWNLOAD") == "1" {
+		d.download = &downloadWindow{reserved: d.flows.ports}
+		d.downloadPacer = newTLSDownloadPacer(ctx.Done())
+	}
 	var pacer *bulkPacer
 	if !tlsOK && c.config.bulkScheduling.enabled() {
 		pacer = &bulkPacer{stats: q.Conn.ConnectionStats, stop: ctx.Done()}
@@ -482,6 +516,20 @@ func (l *links) startMulti(main *linkConn, q *linkQUICStream, remote version_met
 		if tlsOK {
 			options = lane.receiveOptions(options, i < d.flows.ack)
 		}
+		// A returning download can converge from all bulk lanes into one
+		// small ACK queue even though every bulk receive queue is idle.
+		if tlsOK && i == d.flows.ack && c.config.tlsAckQueue {
+			options = append(options, iwn.WithReceiveQueueBytes(512<<10))
+		}
+		// These packet connections carry exactly one authenticated peer. Each
+		// pending queue is separate from the steady-state send/receive queues.
+		pendingLimit := min(limit, uint64(768<<10))
+		if d.routeQueue {
+			options = append(options, iwn.WithPendingPathQueue(remote.publicKey, pendingLimit))
+		}
+		if d.downloadPacer != nil && i < d.flows.ack {
+			options = append(options, iwn.WithBulkController(d.downloadPacer))
+		}
 		if pacer != nil {
 			lane.controller = newBulkLane(pacer, limit, c.config.bulkScheduling)
 			options = append(options, iwn.WithBulkController(lane.controller))
@@ -489,6 +537,9 @@ func (l *links) startMulti(main *linkConn, q *linkQUICStream, remote version_met
 		lane.pc, err = iwe.NewPacketConnWithPassword(c.secret, c.config.groupPassword, options...)
 		if err != nil {
 			return nil, err
+		}
+		if d.routeQueue {
+			lane.pc.EnablePendingQueue(remote.publicKey, pendingLimit)
 		}
 	}
 	if tlsOK {
@@ -531,30 +582,44 @@ func (lc *linkConn) ReportPeerQueue(limit, queued, dropped uint64) {
 	}
 }
 
+// PendingInfo uses separate counters because a session payload may also
+// cross the path queue. Flushed counts handoffs, not peer acknowledgments.
+type PendingInfo struct {
+	PathQueued     uint64 `json:"path_queued"`
+	PathFlushed    uint64 `json:"path_flushed"`
+	PathDropped    uint64 `json:"path_dropped"`
+	SessionQueued  uint64 `json:"session_queued"`
+	SessionFlushed uint64 `json:"session_flushed"`
+	SessionDropped uint64 `json:"session_dropped"`
+}
+
 // QUICStreamInfo counts stream bytes separately from IP bytes offered by the
 // local flow scheduler. No addresses, ports or payloads are exported.
 type QUICStreamInfo struct {
-	Receive    *iwn.ReceiveQueueStats `json:"receive,omitempty"`
-	Delivery   *laneReceived          `json:"delivery,omitempty"`
-	Payloads   *lanePayloads          `json:"tcp_payloads,omitempty"`
-	Trace      *laneHistory           `json:"trace,omitempty"`
-	Recovery   *recoveryInfo          `json:"recovery,omitempty"`
-	TCP        *laneTCPInfo           `json:"tcp,omitempty"`
-	ID         int                    `json:"id"`
-	Ready      bool                   `json:"ready"`
-	TX         uint64                 `json:"tx"`
-	RX         uint64                 `json:"rx"`
-	Flows      uint64                 `json:"flows"`
-	Packets    uint64                 `json:"packets"`
-	IPBytes    uint64                 `json:"ip_bytes"`
-	Role       string                 `json:"role"`
-	QueueLimit uint64                 `json:"queue_limit"`
-	Queued     uint64                 `json:"queued"`
-	QueuePeak  uint64                 `json:"queue_peak"`
-	QueueDrops uint64                 `json:"queue_drops"`
-	Adaptive   *BulkInfo              `json:"adaptive,omitempty"`
-	Sends      *StreamSendInfo        `json:"sends,omitempty"`
-	Connection *QUICConnectionInfo    `json:"connection,omitempty"`
+	DownloadPacer  *TLSDownloadInfo       `json:"download_pacer,omitempty"`
+	DownloadWindow *downloadStats         `json:"download_window,omitempty"`
+	Pending        *PendingInfo           `json:"pending,omitempty"`
+	Receive        *iwn.ReceiveQueueStats `json:"receive,omitempty"`
+	Delivery       *laneReceived          `json:"delivery,omitempty"`
+	Payloads       *lanePayloads          `json:"tcp_payloads,omitempty"`
+	Trace          *laneHistory           `json:"trace,omitempty"`
+	Recovery       *recoveryInfo          `json:"recovery,omitempty"`
+	TCP            *laneTCPInfo           `json:"tcp,omitempty"`
+	ID             int                    `json:"id"`
+	Ready          bool                   `json:"ready"`
+	TX             uint64                 `json:"tx"`
+	RX             uint64                 `json:"rx"`
+	Flows          uint64                 `json:"flows"`
+	Packets        uint64                 `json:"packets"`
+	IPBytes        uint64                 `json:"ip_bytes"`
+	Role           string                 `json:"role"`
+	QueueLimit     uint64                 `json:"queue_limit"`
+	Queued         uint64                 `json:"queued"`
+	QueuePeak      uint64                 `json:"queue_peak"`
+	QueueDrops     uint64                 `json:"queue_drops"`
+	Adaptive       *BulkInfo              `json:"adaptive,omitempty"`
+	Sends          *StreamSendInfo        `json:"sends,omitempty"`
+	Connection     *QUICConnectionInfo    `json:"connection,omitempty"`
 }
 
 // QUICConnectionInfo is shared by all streams. Report it once, on stream
@@ -637,6 +702,11 @@ func (lc *linkConn) streamInfo() []QUICStreamInfo {
 			RX: atomic.LoadUint64(&stream.rx), TX: atomic.LoadUint64(&stream.tx),
 			Flows: f.assigned[i], Packets: f.packets[i], IPBytes: f.bytes[i],
 		}
+		if i == 0 && d.download != nil {
+			info := d.download.snapshot()
+			out[i].DownloadWindow = &info
+			out[i].DownloadPacer = d.downloadPacer.snapshot()
+		}
 		// During discovery the startup FIFO holds offered packets. Once
 		// ready, the actor's queue takes over. Keep the higher peak.
 		lane := &d.lanes[i]
@@ -647,6 +717,12 @@ func (lc *linkConn) streamInfo() []QUICStreamInfo {
 		}
 		lane.startup.Unlock()
 		if !isQUIC && i > 0 {
+			if d.routeQueue {
+				info := new(PendingInfo)
+				info.PathQueued, info.PathFlushed, info.PathDropped = lane.pc.PacketConn.PendingPathStats()
+				info.SessionQueued, info.SessionFlushed, info.SessionDropped = lane.pc.PendingSessionStats()
+				out[i].Pending = info
+			}
 			if lane.received != nil {
 				out[i].Receive = lane.pc.ReceiveQueue()
 				out[i].Delivery = lane.received.snapshot()

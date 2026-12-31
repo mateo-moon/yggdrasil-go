@@ -1,3 +1,9 @@
+# Both2 Linux server 39.2
+
+This tag, `both2-server-39.2-44`, contains the Linux server paired with iOS build 44. Follow the [build and pairing guide](contrib/both2/README.md) for the matching Ironwood and QUIC tags, pinned binary checksums and private peer launcher. The original upstream documentation follows.
+
+---
+
 # Yggdrasil
 
 [![Build status](https://github.com/yggdrasil-network/yggdrasil-go/actions/workflows/ci.yml/badge.svg)](https://github.com/yggdrasil-network/yggdrasil-go/actions/workflows/ci.yml)

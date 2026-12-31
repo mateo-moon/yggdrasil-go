@@ -37,6 +37,10 @@ func (c *Core) _applyOption(opt SetupOption) (err error) {
 		pk := [32]byte{}
 		copy(pk[:], v)
 		c.config._allowedPublicKeys[pk] = struct{}{}
+	case TLSAckQueue:
+		c.config.tlsAckQueue = bool(v)
+	case TLSRouteQueue:
+		c.config.tlsRouteQueue = bool(v)
 	case TLSBulkLanes:
 		if v < 0 || v > 8 {
 			return fmt.Errorf("invalid number of auxiliary TLS connections: %d", v)
@@ -108,6 +112,17 @@ func (a NodeInfoPrivacy) isSetupOption()  {}
 func (a AllowedPublicKey) isSetupOption() {}
 func (a PeerFilter) isSetupOption()       {}
 func (a GroupPassword) isSetupOption()    {}
+
+// TLSAckQueue enlarges only the receive budget of the dedicated ACK lane.
+type TLSAckQueue bool
+
+func (TLSAckQueue) isSetupOption() {}
+
+// TLSRouteQueue preserves short bursts during route and session discovery on
+// authenticated auxiliary TLS lanes. It does not change the main routed link.
+type TLSRouteQueue bool
+
+func (TLSRouteQueue) isSetupOption() {}
 
 // TLSBulkLanes requests a primary, this many data sockets and one ACK socket over TLS.
 type TLSBulkLanes int
