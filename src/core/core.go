@@ -44,6 +44,10 @@ type Core struct {
 		nodeinfoPrivacy    NodeInfoPrivacy            // immutable after startup
 		_allowedPublicKeys map[[32]byte]struct{}      // configurable after startup
 		tlsBulkLanes       int
+		tlsRouteQueue      bool
+		tlsAckQueue        bool
+		tlsMobileUplink    bool
+		tlsHomeLanes       bool
 		both2              bool
 		tlsUplinkPacing    bool
 		quicStreams        int // immutable after startup
@@ -89,6 +93,18 @@ func New(cert *tls.Certificate, logger Logger, opts ...SetupOption) (*Core, erro
 				return nil, fmt.Errorf("failed to apply configuration option %T: %w", opt, err)
 			}
 		}
+	}
+	if c.config.tlsHomeLanes && (!c.config.both2 || c.config.tlsBulkLanes != 8) {
+		return nil, fmt.Errorf("TLS home lanes require the eight-lane Both2 profile")
+	}
+	if c.config.tlsMobileUplink && (!c.config.both2 || !c.config.tlsRouteQueue || c.config.tlsUplinkPacing || c.config.bulkBytes != 2<<20 || c.config.tlsBulkLanes != 8) {
+		return nil, fmt.Errorf("mobile pacing requires the Both2 profile and route queues")
+	}
+	if c.config.tlsAckQueue && c.config.tlsBulkLanes == 0 {
+		return nil, fmt.Errorf("TLS ACK queue requires auxiliary TLS lanes")
+	}
+	if c.config.tlsRouteQueue && c.config.tlsBulkLanes == 0 {
+		return nil, fmt.Errorf("TLS route queues require auxiliary TLS lanes")
 	}
 	if c.config.tlsUplinkPacing && c.config.tlsBulkLanes == 0 {
 		return nil, fmt.Errorf("TLS pacing requires TLS bulk lanes")

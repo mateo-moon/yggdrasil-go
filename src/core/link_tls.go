@@ -59,7 +59,7 @@ func (l *linkTLS) dial(ctx context.Context, url *url.URL, info linkInfo, options
 		}
 		if n := l.core.config.tlsBulkLanes; n > 0 {
 			tlsconfig.MinVersion = tls.VersionTLS13
-			return dialTLSLanes(ctx, tlsdialer, addr.String(), n+2, options.pinnedEd25519Keys)
+			return dialTLSLanes(ctx, tlsdialer, addr.String(), n+2, options.pinnedEd25519Keys, l.core.config.tlsMobileUplink && l.core.config.tlsHomeLanes)
 		}
 		return tlsdialer.DialContext(ctx, "tcp", addr.String())
 	})

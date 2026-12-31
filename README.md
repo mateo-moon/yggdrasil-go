@@ -1,3 +1,9 @@
+# Both2 mobile transport for iOS build 44
+
+Use the `both2-stable-44` tag of this repository, Ironwood, quic-go and the iOS app in sibling directories. See the [app build instructions](https://github.com/mateo-moon/yggdrasil-ios/tree/both2-stable-44). The [matching Linux 39.2 server](https://github.com/mateo-moon/yggdrasil-go/tree/both2-server-39.2-44/contrib/both2) uses a separate Go checkout. The original upstream documentation follows.
+
+---
+
 # Yggdrasil
 
 [![Build status](https://github.com/yggdrasil-network/yggdrasil-go/actions/workflows/ci.yml/badge.svg)](https://github.com/yggdrasil-network/yggdrasil-go/actions/workflows/ci.yml)

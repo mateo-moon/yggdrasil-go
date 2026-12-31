@@ -12,6 +12,7 @@ const recoveryIdle = time.Second
 
 type recoveryInfo struct {
 	BulkSelection bool                   `json:"bulk_selection"`
+	HomeLanes     bool                   `json:"home_lanes"`
 	TailProbes    bool                   `json:"tail_probes"`
 	Checked       uint64                 `json:"checked"`
 	Impaired      uint64                 `json:"impaired"`
@@ -23,12 +24,13 @@ type recoveryInfo struct {
 	Carrier       [maxQUICStreams]int    `json:"carrier"`
 }
 type laneRecovery struct {
-	read       []func() (lanePoint, bool)
-	queued     func(int) bool
-	probes     atomic.Uint64
-	initialACK uint64       // accessed only on the primary writer actor
-	info       recoveryInfo // guarded by the flow table lock
-	lastUse    [maxQUICStreams + 1]time.Time
+	balanceIdle bool
+	read        []func() (lanePoint, bool)
+	queued      func(int) bool
+	probes      atomic.Uint64
+	initialACK  uint64       // accessed only on the primary writer actor
+	info        recoveryInfo // guarded by the flow table lock
+	lastUse     [maxQUICStreams + 1]time.Time
 }
 
 // YGG_RECOVERY=1 preserves the original combined treatment. The test
@@ -41,19 +43,22 @@ func recoveryOptions() recoveryInfo {
 	}
 }
 
-func (d *streamPeer) initRecovery(ctx context.Context, group *tlsLaneGroup, workers *sync.WaitGroup, both2 bool) {
+func (c *Core) tlsRecoveryOptions() recoveryInfo {
+	if c.config.both2 {
+		return recoveryInfo{BulkSelection: true, TailProbes: true, HomeLanes: c.config.tlsHomeLanes}
+	}
+	return recoveryOptions()
+}
+
+func (d *streamPeer) initRecovery(ctx context.Context, group *tlsLaneGroup, workers *sync.WaitGroup, options recoveryInfo) {
 	if os.Getenv("YGG_LANE_TRACE") == "1" {
 		d.trace = startLaneTrace(ctx, group, workers)
 		d.flows.payloads = new(lanePayloads)
 	}
-	options := recoveryOptions()
-	if both2 {
-		options.BulkSelection, options.TailProbes = true, true
-	}
 	if !options.BulkSelection && !options.TailProbes {
 		return
 	}
-	r := &laneRecovery{info: options, queued: func(i int) bool { return d.lanes[i].conn.sendQueue.current.Load() != 0 }}
+	r := &laneRecovery{balanceIdle: d.uplink != nil && options.HomeLanes, info: options, queued: func(i int) bool { return d.lanes[i].conn.sendQueue.current.Load() != 0 }}
 	// Include primary for sparse probes only. Never select the ACK carrier.
 	for i := 0; i < d.flows.ack; i++ {
 		r.read = append(r.read, traceReader(group.sockets[i]))
@@ -89,6 +94,11 @@ func (r *laneRecovery) choose(home, current int, now time.Time) int {
 	best := current
 	if impaired(p) {
 		r.info.Impaired++
+		// In home mode keep the health observations, but never borrow
+		// another flow's carrier. The policy is fixed before the first SYN.
+		if r.info.HomeLanes {
+			return home
+		}
 		// Avoid concentrating multiple diversions on the same good lane.
 		// A healthy lane's own flow remains pinned there.
 		for i := 1; i < len(r.read); i++ {

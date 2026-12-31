@@ -23,6 +23,7 @@ import (
 // Gomobile will not create headers for Swift/Obj-C etc if they have complex
 // (non-native) types.
 type Yggdrasil struct {
+	upload    *uploadWindow
 	core      *core.Core
 	iprwc     *ipv6rwc.ReadWriteCloser
 	config    *config.NodeConfig
@@ -40,10 +41,11 @@ func (m *Yggdrasil) StartAutoconfigure() error {
 // StartJSON starts a node with the given JSON config. You can get JSON config
 // (rather than HJSON) by using the GenerateConfigJSON() function
 func (m *Yggdrasil) StartJSON(configjson []byte) error {
-	return m.start(configjson, false)
+	return m.start(configjson, false, false, false, false)
 }
 
-func (m *Yggdrasil) start(configjson []byte, both2 bool) error {
+func (m *Yggdrasil) start(configjson []byte, both2, routeQueue, responsive, home bool) error {
+	m.upload = nil
 	debug.SetMemoryLimit(1024 * 1024 * 40)
 
 	logger := log.New(m.log, "", 0)
@@ -72,7 +74,7 @@ func (m *Yggdrasil) start(configjson []byte, both2 bool) error {
 			if err := validateBoth2(m.config); err != nil {
 				return err
 			}
-			options = append(options, core.Both2("8443"))
+			options = append(options, core.Both2("8443"), core.TLSRouteQueue(routeQueue), core.TLSAckQueue(responsive), core.TLSMobileUplink(responsive), core.TLSHomeLanes(home))
 		}
 		for _, peer := range m.config.Peers {
 			options = append(options, core.Peer{URI: peer})

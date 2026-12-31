@@ -112,6 +112,7 @@ func (h *laneHistory) add(e laneEvent) {
 
 // lanePoint is the subset of Linux TCP_INFO needed for one observation.
 type lanePoint struct {
+	sendCW, sendWindow, sendBuffer uint32
 	laneCounters
 	ca                                    uint8
 	cwnd, ssthresh, unacked, sacked, lost uint32

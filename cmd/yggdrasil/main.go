@@ -41,6 +41,8 @@ type node struct {
 
 // The main function is responsible for configuring and starting Yggdrasil.
 func main() {
+	ackQueue := flag.Bool("tlsackqueue", false, "Expand the dedicated TLS ACK receive queue to 512 KiB")
+	routeQueue := flag.Bool("tlsroutequeue", false, "Buffer bursts while auxiliary TLS lanes resolve a path or reopen a session")
 	tlsLanes := flag.Int("tlsbulklanes", 0, "Experimental TLS data connections plus one ACK socket per pinned peer (1–8, both peers must agree, 0 disables)")
 	tlsPacing := flag.Bool("tlsuplinkpacing", false, "Linux only, limit each dialed TLS bulk socket to 10 Mbps")
 	streams := flag.Int("quicstreams", 1, "QUIC streams per link (1 or experimental 2, 4, 8, both peers must agree)")
@@ -212,6 +214,7 @@ func main() {
 		}
 		options := []core.SetupOption{
 			core.TLSBulkLanes(*tlsLanes),
+			core.TLSRouteQueue(*routeQueue), core.TLSAckQueue(*ackQueue),
 			core.TLSUplinkPacing(*tlsPacing),
 			core.QUICStreams(*streams),
 			core.QUICReservation{Ports: *interactive, BulkBytes: *bulkBytes},

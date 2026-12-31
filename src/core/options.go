@@ -41,6 +41,14 @@ func (c *Core) _applyOption(opt SetupOption) (err error) {
 		c.config.both2 = true
 		c.config.tlsBulkLanes = 8
 		return c._applyOption(QUICReservation{Ports: string(v), BulkBytes: 2 << 20})
+	case TLSMobileUplink:
+		c.config.tlsMobileUplink = bool(v)
+	case TLSHomeLanes:
+		c.config.tlsHomeLanes = bool(v)
+	case TLSAckQueue:
+		c.config.tlsAckQueue = bool(v)
+	case TLSRouteQueue:
+		c.config.tlsRouteQueue = bool(v)
 	case TLSBulkLanes:
 		if v < 0 || v > 8 {
 			return fmt.Errorf("invalid number of auxiliary TLS connections: %d", v)
@@ -118,6 +126,29 @@ func (a NodeInfoPrivacy) isSetupOption()  {}
 func (a AllowedPublicKey) isSetupOption() {}
 func (a PeerFilter) isSetupOption()       {}
 func (a GroupPassword) isSetupOption()    {}
+
+// TLSMobileUplink controls active path refresh, aggregate upload pacing
+// and responsive service on the primary socket of an outbound Both2 peer.
+type TLSMobileUplink bool
+
+func (TLSMobileUplink) isSetupOption() {}
+
+// TLSHomeLanes keeps each tracked Both2 bulk flow on its original round-robin
+// data lane across idle bursts. Pure ACKs still use the dedicated ACK lane.
+type TLSHomeLanes bool
+
+func (TLSHomeLanes) isSetupOption() {}
+
+// TLSAckQueue enlarges only the receive budget of the dedicated ACK lane.
+type TLSAckQueue bool
+
+func (TLSAckQueue) isSetupOption() {}
+
+// TLSRouteQueue preserves short bursts during route and session discovery on
+// authenticated auxiliary TLS lanes. It does not change the main routed link.
+type TLSRouteQueue bool
+
+func (TLSRouteQueue) isSetupOption() {}
 
 // TLSBulkLanes requests a primary, this many data sockets and one ACK socket over TLS.
 type TLSBulkLanes int

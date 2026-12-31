@@ -9,7 +9,7 @@ import (
 
 // Each bulk TLS socket has a dedicated local PacketConn. Keep its bounded
 // receive backlog independent of the maximum permitted single message.
-// Neither the shared primary nor the pure ACK connection needs extra space.
+// The ACK lane has a separate optional receive budget.
 const bulkReceiveBytes = 2 << 20
 
 func (s *streamLane) receiveOptions(opts []iwn.Option, bulk, both2 bool) []iwn.Option {

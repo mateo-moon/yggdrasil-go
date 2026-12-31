@@ -40,11 +40,15 @@ type lanePacket struct {
 }
 
 type streamPeer struct {
-	trace   *laneTrace
-	lanes   []streamLane
-	flows   flowTable
-	stats   bool
-	recheck bool
+	uplink     *tlsUplinkPacer
+	refreshes  atomic.Uint64
+	responsive bool
+	routeQueue bool
+	trace      *laneTrace
+	lanes      []streamLane
+	flows      flowTable
+	stats      bool
+	recheck    bool
 }
 
 func (d *streamPeer) ready() bool {
@@ -262,7 +266,10 @@ func (f *flowTable) route(k flowKey, size int, ready bool, now time.Time, ack bo
 	}
 	index := e.lane
 	if f.recovery != nil && f.recovery.info.BulkSelection && e.lane != 0 && k[0] == 6 && !ack {
-		if e.physical == 0 {
+		if f.recovery.balanceIdle {
+			start := ready && payload >= 512 && now.Sub(e.dataAt) >= recoveryIdle
+			e.physical = f.recovery.mobileCarrier(e.lane, now, start)
+		} else if e.physical == 0 {
 			e.physical = e.lane
 		} else if ready && now.Sub(e.dataAt) >= recoveryIdle {
 			e.physical = f.recovery.choose(e.lane, e.physical, now)
@@ -314,7 +321,7 @@ func (m *multiQUIC) choose(dest net.Addr, data []byte) *streamLane {
 	peer := p.(*streamPeer)
 	ack := peer.flows.ack != 0 && pureTCPAck(data)
 	payload := 0
-	if peer.flows.payloads != nil {
+	if peer.flows.payloads != nil || (peer.flows.recovery != nil && peer.flows.recovery.balanceIdle) {
 		payload = tcpPayloadSize(data)
 	}
 	lane := peer.flows.route(key, len(data), peer.ready(), time.Now(), ack, payload)
@@ -399,6 +406,7 @@ func (l *links) startMulti(main *linkConn, q *linkQUICStream, remote version_met
 		d.flows.count--
 		d.flows.ack = count - 1
 	}
+	d.routeQueue = tlsOK && c.config.tlsRouteQueue
 	d.stats = c.config.streamStats
 	d.recheck = c.config.recheckStartup
 	main.sendQueue.limit.Store(65535 * 2)
@@ -436,6 +444,10 @@ func (l *links) startMulti(main *linkConn, q *linkQUICStream, remote version_met
 	}
 	timeout, end := context.WithTimeout(ctx, 10*time.Second)
 	defer end()
+	if tlsOK && kind != linkTypeIncoming && c.config.tlsMobileUplink {
+		d.uplink = newTLSUplinkPacer(ctx.Done())
+		d.responsive = responsivePrimary(group.sockets[0])
+	}
 	var pacer *bulkPacer
 	if !tlsOK && c.config.bulkScheduling.enabled() {
 		pacer = &bulkPacer{stats: q.Conn.ConnectionStats, stop: ctx.Done()}
@@ -482,6 +494,20 @@ func (l *links) startMulti(main *linkConn, q *linkQUICStream, remote version_met
 		if tlsOK {
 			options = lane.receiveOptions(options, i < d.flows.ack, c.config.both2)
 		}
+		// A returning download can converge from all bulk lanes into one
+		// small ACK queue even though every bulk receive queue is idle.
+		if tlsOK && i == d.flows.ack && c.config.tlsAckQueue {
+			options = append(options, iwn.WithReceiveQueueBytes(512<<10))
+		}
+		// These packet connections carry exactly one authenticated peer. Each
+		// pending queue is separate from the steady-state send/receive queues.
+		pendingLimit := min(limit, uint64(768<<10))
+		if d.routeQueue {
+			options = append(options, iwn.WithPendingPathQueue(remote.publicKey, pendingLimit))
+		}
+		if d.uplink != nil && i < d.flows.ack {
+			options = append(options, iwn.WithBulkController(d.uplink))
+		}
 		if pacer != nil {
 			lane.controller = newBulkLane(pacer, limit, c.config.bulkScheduling)
 			options = append(options, iwn.WithBulkController(lane.controller))
@@ -490,9 +516,12 @@ func (l *links) startMulti(main *linkConn, q *linkQUICStream, remote version_met
 		if err != nil {
 			return nil, err
 		}
+		if d.routeQueue {
+			lane.pc.EnablePendingQueue(remote.publicKey, pendingLimit)
+		}
 	}
 	if tlsOK {
-		d.initRecovery(ctx, group, &workers, c.config.both2)
+		d.initRecovery(ctx, group, &workers, c.tlsRecoveryOptions())
 		if c.config.both2 && d.flows.recovery == nil {
 			return nil, fmt.Errorf("Both2 needs socket information on all data connections")
 		}
@@ -512,6 +541,9 @@ func (l *links) startMulti(main *linkConn, q *linkQUICStream, remote version_met
 			_ = lane.pc.HandleConn(remote.publicKey, lane.conn, max(remote.priority, opts.priority))
 		})
 		workers.Go(func() { lane.serve(ctx, kind) })
+	}
+	if d.uplink != nil {
+		workers.Go(func() { d.refreshActive(ctx, 4*time.Second) })
 	}
 	started = true
 	return stop, nil
@@ -534,30 +566,46 @@ func (lc *linkConn) ReportPeerQueue(limit, queued, dropped uint64) {
 	}
 }
 
+// PendingInfo uses separate counters because a session payload may also
+// cross the path queue. Flushed counts handoffs, not peer acknowledgments.
+type PendingInfo struct {
+	PathQueued     uint64 `json:"path_queued"`
+	PathFlushed    uint64 `json:"path_flushed"`
+	PathDropped    uint64 `json:"path_dropped"`
+	SessionQueued  uint64 `json:"session_queued"`
+	SessionFlushed uint64 `json:"session_flushed"`
+	SessionDropped uint64 `json:"session_dropped"`
+}
+
 // QUICStreamInfo counts stream bytes separately from IP bytes offered by the
 // local flow scheduler. No addresses, ports or payloads are exported.
 type QUICStreamInfo struct {
-	Receive    *iwn.ReceiveQueueStats `json:"receive,omitempty"`
-	Delivery   *laneReceived          `json:"delivery,omitempty"`
-	Payloads   *lanePayloads          `json:"tcp_payloads,omitempty"`
-	Trace      *laneHistory           `json:"trace,omitempty"`
-	Recovery   *recoveryInfo          `json:"recovery,omitempty"`
-	TCP        *laneTCPInfo           `json:"tcp,omitempty"`
-	ID         int                    `json:"id"`
-	Ready      bool                   `json:"ready"`
-	TX         uint64                 `json:"tx"`
-	RX         uint64                 `json:"rx"`
-	Flows      uint64                 `json:"flows"`
-	Packets    uint64                 `json:"packets"`
-	IPBytes    uint64                 `json:"ip_bytes"`
-	Role       string                 `json:"role"`
-	QueueLimit uint64                 `json:"queue_limit"`
-	Queued     uint64                 `json:"queued"`
-	QueuePeak  uint64                 `json:"queue_peak"`
-	QueueDrops uint64                 `json:"queue_drops"`
-	Adaptive   *BulkInfo              `json:"adaptive,omitempty"`
-	Sends      *StreamSendInfo        `json:"sends,omitempty"`
-	Connection *QUICConnectionInfo    `json:"connection,omitempty"`
+	SocketReceive int                    `json:"socket_receive,omitempty"`
+	Uplink        *TLSUplinkInfo         `json:"uplink,omitempty"`
+	Refreshes     uint64                 `json:"refreshes,omitempty"`
+	Responsive    bool                   `json:"responsive,omitempty"`
+	Pending       *PendingInfo           `json:"pending,omitempty"`
+	Receive       *iwn.ReceiveQueueStats `json:"receive,omitempty"`
+	Delivery      *laneReceived          `json:"delivery,omitempty"`
+	Payloads      *lanePayloads          `json:"tcp_payloads,omitempty"`
+	Trace         *laneHistory           `json:"trace,omitempty"`
+	Recovery      *recoveryInfo          `json:"recovery,omitempty"`
+	TCP           *laneTCPInfo           `json:"tcp,omitempty"`
+	ID            int                    `json:"id"`
+	Ready         bool                   `json:"ready"`
+	TX            uint64                 `json:"tx"`
+	RX            uint64                 `json:"rx"`
+	Flows         uint64                 `json:"flows"`
+	Packets       uint64                 `json:"packets"`
+	IPBytes       uint64                 `json:"ip_bytes"`
+	Role          string                 `json:"role"`
+	QueueLimit    uint64                 `json:"queue_limit"`
+	Queued        uint64                 `json:"queued"`
+	QueuePeak     uint64                 `json:"queue_peak"`
+	QueueDrops    uint64                 `json:"queue_drops"`
+	Adaptive      *BulkInfo              `json:"adaptive,omitempty"`
+	Sends         *StreamSendInfo        `json:"sends,omitempty"`
+	Connection    *QUICConnectionInfo    `json:"connection,omitempty"`
 }
 
 // QUICConnectionInfo is shared by all streams. Report it once, on stream
@@ -650,11 +698,20 @@ func (lc *linkConn) streamInfo() []QUICStreamInfo {
 		}
 		lane.startup.Unlock()
 		if !isQUIC && i > 0 {
+			if d.routeQueue {
+				info := new(PendingInfo)
+				info.PathQueued, info.PathFlushed, info.PathDropped = lane.pc.PacketConn.PendingPathStats()
+				info.SessionQueued, info.SessionFlushed, info.SessionDropped = lane.pc.PendingSessionStats()
+				out[i].Pending = info
+			}
 			if lane.received != nil {
 				out[i].Receive = lane.pc.ReceiveQueue()
 				out[i].Delivery = lane.received.snapshot()
 			}
 			out[i].TCP, _ = inspectLane(stream.Conn, false)
+			if d.uplink != nil && i < d.flows.ack {
+				out[i].SocketReceive = bulkReadBuffer(stream.Conn)
+			}
 		}
 		if ctrl := d.lanes[i].controller; ctrl != nil {
 			out[i].Adaptive = ctrl.snapshot()
@@ -662,6 +719,11 @@ func (lc *linkConn) streamInfo() []QUICStreamInfo {
 		if isQUIC && qconn.sends != nil {
 			out[i].Sends = qconn.sends.snapshot(i)
 		}
+	}
+	if d.uplink != nil {
+		out[0].Uplink = d.uplink.snapshot()
+		out[0].Refreshes = d.refreshes.Load()
+		out[0].Responsive = d.responsive
 	}
 	out[0].Connection = connection
 	out[0].Trace = d.trace.Snapshot()

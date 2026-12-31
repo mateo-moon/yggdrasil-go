@@ -48,7 +48,7 @@ func laneKey(c *tls.Conn, count int) (keyArray, error) {
 	return keyArray(pub), nil
 }
 
-func dialTLSLanes(parent context.Context, d *tls.Dialer, addr string, count int, pins map[keyArray]struct{}) (net.Conn, error) {
+func dialTLSLanes(parent context.Context, d *tls.Dialer, addr string, count int, pins map[keyArray]struct{}, mobileBulk bool) (net.Conn, error) {
 	if len(pins) == 0 {
 		return nil, fmt.Errorf("TLS lanes require an explicit peer key")
 	}
@@ -63,8 +63,9 @@ func dialTLSLanes(parent context.Context, d *tls.Dialer, addr string, count int,
 	errs := make([]error, count)
 	var wg sync.WaitGroup
 	for i := range count {
+		dialer := bulkDialer(d, mobileBulk, i, count)
 		wg.Go(func() {
-			c, err := d.DialContext(ctx, "tcp", addr)
+			c, err := dialer.DialContext(ctx, "tcp", addr)
 			if err != nil {
 				errs[i] = err
 				cancel()

@@ -19,6 +19,16 @@ import (
 // generate a third key for negative cases so rejection isn't a self-dial.
 func tlsLanePair(t *testing.T, incoming, outgoing int, reject string) (*Core, *Core, *url.URL) {
 	t.Helper()
+	return tlsLanePairWithQueue(t, incoming, outgoing, reject, false)
+}
+
+func tlsLanePairWithQueue(t *testing.T, incoming, outgoing int, reject string, queue bool) (*Core, *Core, *url.URL) {
+	t.Helper()
+	return tlsLanePairProfile(t, incoming, outgoing, reject, queue, false)
+}
+
+func tlsLanePairProfile(t *testing.T, incoming, outgoing int, reject string, queue, responsive bool) (*Core, *Core, *url.URL) {
+	t.Helper()
 	ca, cb := config.GenerateConfig(), config.GenerateConfig()
 	require_NoError(t, ca.GenerateSelfSignedCertificate())
 	require_NoError(t, cb.GenerateSelfSignedCertificate())
@@ -34,8 +44,14 @@ func tlsLanePair(t *testing.T, incoming, outgoing int, reject string) (*Core, *C
 	}
 	node := func(cfg *config.NodeConfig, allowed ed25519.PublicKey, count int) *Core {
 		t.Helper()
-		c, err := New(cfg.Certificate, nil, AllowedPublicKey(allowed), GroupPassword("test-tls-lanes"),
-			TLSBulkLanes(count), QUICReservation{"8443", 2 << 20})
+		opts := []SetupOption{AllowedPublicKey(allowed), GroupPassword("test-tls-lanes")}
+		if queue {
+			require_Equal(t, count, 8)
+			opts = append(opts, Both2("8443"), TLSRouteQueue(true), TLSAckQueue(responsive), TLSMobileUplink(responsive))
+		} else {
+			opts = append(opts, TLSBulkLanes(count), QUICReservation{"8443", 2 << 20})
+		}
+		c, err := New(cfg.Certificate, nil, opts...)
 		require_NoError(t, err)
 		t.Cleanup(c.Stop)
 		return c
@@ -78,11 +94,15 @@ func tlsLanePeer(local, remote *Core) *streamPeer {
 // Synthetic IPv6 frames traverse the complete authenticated peer stack.
 // Reverse traffic reverses both the addresses and ports.
 func tlsLanePayload(id, seq int, reverse bool) []byte {
+	return tlsLanePayloadSized(id, seq, reverse, 120+31*id+seq)
+}
+
+func tlsLanePayloadSized(id, seq int, reverse bool, size int) []byte {
 	proto := byte(6)
 	if id%2 == 1 {
 		proto = 17
 	}
-	b := testIPv6Flow(uint16(20000+id), proto, 120+31*id+seq, seq)
+	b := testIPv6Flow(uint16(20000+id), proto, size, seq)
 	port := uint16(39761)
 	if id == 0 {
 		port = 8443
@@ -352,4 +372,132 @@ func TestTLSLanesAssembly(t *testing.T) {
 		t.Fatal("assembly did not exit")
 	}
 	closed(unrelated)
+}
+
+// TestTLSRouteQueueExpiry exercises actual TLS auxiliary lanes on loopback.
+// Neither endpoint sends traffic during the idle period. Avoid changing
+// protocol timers to make sure the default session and path expiries interact.
+func TestTLSRouteQueueExpiry(t *testing.T) {
+	if testing.Short() {
+		t.Skip("uses real 60-second inactivity timers")
+	}
+	a, b, _ := tlsLanePairWithQueue(t, 8, 8, "", true)
+	toA, toB := quicTestReader(a), quicTestReader(b)
+	ready := func(n *Core) bool {
+		peers := n.GetPeers()
+		if len(peers) != 1 || !peers[0].Up || !allReady(peers[0].TLSLanes, 10) {
+			return false
+		}
+		for i, l := range peers[0].TLSLanes {
+			if (l.Pending != nil) != (i != 0) {
+				t.Fatalf("unexpected queue registration at lane %d", i)
+			}
+		}
+		return true
+	}
+	tlsLaneWait(t, "queue peers", 20*time.Second, func() bool { return ready(a) && ready(b) })
+	burst := func(src, dst *Core, got <-chan []byte, id int, reverse bool) {
+		t.Helper()
+		var want [][]byte
+		// A single burst must exercise more than the old 128 KiB budget.
+		for seq := range 240 {
+			frame := tlsLanePayloadSized(id, seq, reverse, 1500)
+			n, err := src.WriteTo(frame, dst.LocalAddr())
+			require_NoError(t, err)
+			require_Equal(t, n, len(frame))
+			want = append(want, frame)
+		}
+		deadline := time.After(5 * time.Second)
+		for i, x := range want {
+			select {
+			case y := <-got:
+				if !bytes.Equal(x, y) {
+					t.Fatalf("cold flow %d out of order or missing at packet %d", id, i+1)
+				}
+			case <-deadline:
+				t.Fatalf("timed out at packet %d", i+1)
+			}
+		}
+	}
+	burst(a, b, toB, 1, false)
+	burst(b, a, toA, 2, true)
+	before := a.GetPeers()[0].TLSLanes[1].Pending
+	time.Sleep(63 * time.Second)
+	if !ready(a) || !ready(b) {
+		t.Fatal("TLS connection closed while idle")
+	}
+	burst(a, b, toB, 1, false)
+	burst(b, a, toA, 2, true)
+	after := a.GetPeers()[0].TLSLanes[1].Pending
+	if after.SessionQueued <= before.SessionQueued || after.SessionQueued != after.SessionFlushed || after.PathQueued <= before.PathQueued || after.PathQueued != after.PathFlushed || after.SessionDropped != 0 || after.PathDropped != 0 {
+		t.Fatalf("before %+v after %+v", before, after)
+	}
+}
+
+// Keep only the primary active across the real path and session timers.
+// All bulk sockets should still have a return route on the next transfer.
+func TestTLSActiveRefresh(t *testing.T) {
+	if testing.Short() {
+		t.Skip("uses real 60-second inactivity timers")
+	}
+	a, b, _ := tlsLanePairProfile(t, 8, 8, "", true, true)
+	tlsLaneWait(t, "responsive peers", 20*time.Second, func() bool {
+		for _, n := range []*Core{a, b} {
+			p := n.GetPeers()
+			if len(p) != 1 || !p[0].Up || !allReady(p[0].TLSLanes, 10) {
+				return false
+			}
+		}
+		return true
+	})
+	toA, toB := quicTestReader(a), quicTestReader(b)
+	burst := func(n, dst *Core, got <-chan []byte, id, size, count int) {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		for i := range count {
+			data := tlsLanePayloadSized(id, i, false, size)
+			_, err := n.WriteTo(data, dst.LocalAddr())
+			require_NoError(t, err)
+		}
+		for i := range count {
+			select {
+			case data := <-got:
+				if !bytes.Equal(data, tlsLanePayloadSized(id, i, false, size)) {
+					t.Fatalf("flow %d sequence %d", id, i)
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for %d", i)
+			}
+		}
+	}
+	pending := func(n *Core) uint64 {
+		var admissions uint64
+		lanes := n.GetPeers()[0].TLSLanes
+		for i, l := range lanes[1:] {
+			size := uint64(2 << 20)
+			if i == 8 {
+				size = 512 << 10
+			}
+			if l.Receive == nil || l.Receive.Limit != size || l.Receive.Drops != 0 || l.Pending == nil || l.Pending.PathDropped+l.Pending.SessionDropped != 0 {
+				t.Fatalf("lane %d rx %+v pending %+v", i+1, l.Receive, l.Pending)
+			}
+			admissions += l.Pending.PathQueued + l.Pending.SessionQueued
+		}
+		return admissions
+	}
+	burst(b, a, toA, 1, 1500, 240)
+	burst(a, b, toB, 1, 1500, 240)
+	before := pending(a) + pending(b)
+	for range 22 {
+		burst(b, a, toA, 0, 120, 1)
+		time.Sleep(3 * time.Second)
+	}
+	burst(b, a, toA, 1, 1500, 240)
+	burst(a, b, toB, 1, 1500, 240)
+	l := b.GetPeers()[0].TLSLanes[0]
+	after := pending(a) + pending(b)
+	t.Logf("before %d after %d refreshes %d paced %+v", before, after, l.Refreshes, l.Uplink)
+	if after != before || l.Refreshes < 14 || l.Uplink == nil || l.Uplink.Waits == 0 || l.Uplink.Frames < 480 || a.GetPeers()[0].TLSLanes[0].Uplink != nil {
+		t.Fatal("unexpected lane refresh, pacing, or new route lookup")
+	}
 }

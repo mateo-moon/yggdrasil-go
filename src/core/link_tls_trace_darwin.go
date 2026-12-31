@@ -19,6 +19,7 @@ func darwinPoint(v *unix.TCPConnectionInfo) (lanePoint, bool) {
 		return lanePoint{}, false
 	}
 	p := lanePoint{
+		sendCW: v.Snd_cwnd, sendWindow: v.Snd_wnd, sendBuffer: v.Snd_sbbytes,
 		cwnd: v.Snd_cwnd / v.Maxseg, ssthresh: v.Snd_ssthresh / v.Maxseg,
 		rtoUS: uint32(min(uint64(v.Rto)*1000, 0xffffffff)), rttUS: uint32(min(uint64(v.Srtt)*1000, 0xffffffff)),
 		laneCounters: laneCounters{
